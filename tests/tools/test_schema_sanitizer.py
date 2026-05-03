@@ -197,6 +197,25 @@ def test_items_sanitized_in_array_schema():
     assert items == {"type": "object", "properties": {}}
 
 
+def test_array_without_items_gets_default_object_items_schema():
+    tools = [_tool("mcp_google_workspace_draft_email", {
+        "type": "object",
+        "properties": {
+            "attachments": {
+                "type": "array",
+                "description": "Files to attach",
+            },
+        },
+    })]
+    out = sanitize_tool_schemas(tools)
+    attachments = out[0]["function"]["parameters"]["properties"]["attachments"]
+    assert attachments == {
+        "type": "array",
+        "description": "Files to attach",
+        "items": {"type": "object", "properties": {}},
+    }
+
+
 def test_empty_tools_list_returns_empty():
     assert sanitize_tool_schemas([]) == []
 

@@ -15,8 +15,10 @@ The failure modes we've seen in the wild:
   grammar generator can't constrain.
 * A schema value that is the bare string ``"object"`` instead of a dict
   (malformed MCP server output, e.g. ``additionalProperties: "object"``).
-* ``"type": ["string", "null"]`` array types — many converters only accept
+* ``type: ["string", "null"]`` array types — many converters only accept
   single-string ``type``.
+* ``{"type": "array"}`` with no ``items`` — rejected by strict OpenAI/Codex
+  tool-schema validation as an unconstrained array.
 * ``anyOf`` / ``oneOf`` unions whose only purpose is to permit ``null`` for
   optional fields (common Pydantic/MCP shape). Anthropic rejects these at
   the top of ``input_schema``; collapse them to the non-null branch.
@@ -242,6 +244,13 @@ def _sanitize_node(node: Any, path: str) -> Any:
     # llama.cpp's grammar generator can't constrain a free-form object.
     if out.get("type") == "object" and not isinstance(out.get("properties"), dict):
         out["properties"] = {}
+
+    # Array nodes without an ``items`` schema are invalid for strict tool
+    # validators (OpenAI/Codex rejects them with "array schema missing items").
+    # Use a permissive object item schema rather than letting one malformed MCP
+    # tool poison the whole request.
+    if out.get("type") == "array" and not isinstance(out.get("items"), dict):
+        out["items"] = {"type": "object", "properties": {}}
 
     # Prune ``required`` entries that don't exist in properties (defense
     # against malformed MCP schemas; also caught upstream for MCP tools, but
