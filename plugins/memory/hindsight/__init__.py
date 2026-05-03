@@ -341,6 +341,77 @@ def _build_embedded_profile_env(config: dict[str, Any], *, llm_api_key: str | No
     return env_values
 
 
+def _normalize_llm_fallbacks(value: Any) -> list[dict[str, Any]]:
+    """Normalize local-embedded LLM fallback config entries.
+
+    ``llm_fallbacks`` may be a JSON string, a single mapping, or a list of
+    mappings. Each mapping mirrors the primary local-embedded LLM keys:
+    ``llm_provider``, ``llm_model``, optional ``llm_base_url`` and optional
+    ``llm_api_key``/``llmApiKey``. Invalid or incomplete entries are skipped.
+    """
+    if not value:
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except Exception:
+            logger.warning("Invalid Hindsight llm_fallbacks JSON; ignoring")
+            return []
+    if isinstance(value, dict):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+
+    fallbacks: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        provider = str(item.get("llm_provider") or item.get("provider") or "").strip()
+        model = str(item.get("llm_model") or item.get("model") or "").strip()
+        if not provider or not model:
+            continue
+        entry = dict(item)
+        entry["llm_provider"] = provider
+        entry["llm_model"] = model
+        if "base_url" in entry and "llm_base_url" not in entry:
+            entry["llm_base_url"] = entry.get("base_url")
+        fallbacks.append(entry)
+    return fallbacks
+
+
+def _embedded_llm_config_summary(config: dict[str, Any]) -> str:
+    provider = str(config.get("llm_provider") or "").strip() or "unknown"
+    model = str(config.get("llm_model") or "").strip() or "unknown"
+    base_url = str(config.get("llm_base_url") or "").strip()
+    return f"{provider}/{model}" + (f" @ {base_url}" if base_url else "")
+
+
+def _build_llm_config_chain(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return primary local-embedded LLM config plus configured fallbacks."""
+    primary = dict(config)
+    chain = [primary]
+    seen = {
+        (
+            str(primary.get("llm_provider") or ""),
+            str(primary.get("llm_model") or ""),
+            str(primary.get("llm_base_url") or ""),
+        )
+    }
+    for fallback in _normalize_llm_fallbacks(config.get("llm_fallbacks")):
+        merged = dict(config)
+        merged.update(fallback)
+        key = (
+            str(merged.get("llm_provider") or ""),
+            str(merged.get("llm_model") or ""),
+            str(merged.get("llm_base_url") or ""),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        chain.append(merged)
+    return chain
+
+
 def _embedded_profile_env_path(config: dict[str, Any]):
     from pathlib import Path
 
@@ -428,6 +499,8 @@ class HindsightMemoryProvider(MemoryProvider):
         self._budget = "mid"
         self._mode = "cloud"
         self._llm_base_url = ""
+        self._llm_config_chain: list[dict[str, Any]] = []
+        self._llm_config_index = 0
         self._memory_mode = "hybrid"  # "context", "tools", or "hybrid"
         self._prefetch_method = "recall"  # "recall" or "reflect"
         self._retain_tags: List[str] = []
@@ -745,6 +818,7 @@ class HindsightMemoryProvider(MemoryProvider):
             {"key": "llm_base_url", "description": "Endpoint URL (e.g. http://192.168.1.10:8080/v1)", "default": "", "when": {"mode": "local_embedded", "llm_provider": "openai_compatible"}},
             {"key": "llm_api_key", "description": "LLM API key (optional for openai_compatible)", "secret": True, "env_var": "HINDSIGHT_LLM_API_KEY", "when": {"mode": "local_embedded"}},
             {"key": "llm_model", "description": "LLM model", "default": "gpt-4o-mini", "default_from": {"field": "llm_provider", "map": _PROVIDER_DEFAULT_MODELS}, "when": {"mode": "local_embedded"}},
+            {"key": "llm_fallbacks", "description": "Optional local-embedded LLM fallback list. JSON/list of objects with llm_provider, llm_model, optional llm_base_url/api key", "default": [], "when": {"mode": "local_embedded"}},
             {"key": "bank_id", "description": "Memory bank name (static fallback when bank_id_template is unset)", "default": "hermes"},
             {"key": "bank_id_template", "description": "Optional template to derive bank_id dynamically. Placeholders: {profile}, {workspace}, {platform}, {user}, {session}. Example: hermes-{profile}", "default": ""},
             {"key": "bank_mission", "description": "Mission/purpose description for the memory bank"},
@@ -834,6 +908,43 @@ class HindsightMemoryProvider(MemoryProvider):
             )
         )
 
+    def _switch_to_next_llm_fallback(self, reason: Exception) -> bool:
+        """Switch embedded Hindsight daemon to the next configured LLM fallback."""
+        if self._mode != "local_embedded":
+            return False
+        if not self._llm_config_chain or self._llm_config_index + 1 >= len(self._llm_config_chain):
+            return False
+
+        previous = self._config
+        self._llm_config_index += 1
+        next_config = dict(self._llm_config_chain[self._llm_config_index])
+        profile = next_config.get("profile", "hermes")
+        logger.warning(
+            "Hindsight LLM operation failed on %s (%s); switching to fallback #%d: %s",
+            _embedded_llm_config_summary(previous),
+            reason,
+            self._llm_config_index,
+            _embedded_llm_config_summary(next_config),
+        )
+
+        old_client = self._client
+        if old_client is not None:
+            try:
+                manager = getattr(old_client, "_manager", None)
+                if manager is not None and manager.is_running(profile):
+                    manager.stop(profile)
+            except Exception as stop_exc:
+                logger.debug("Failed to stop Hindsight embedded daemon during fallback: %s", stop_exc)
+
+        self._config = next_config
+        self._llm_base_url = next_config.get("llm_base_url", "")
+        try:
+            _materialize_embedded_profile_env(next_config)
+        except Exception as env_exc:
+            logger.debug("Failed to materialize Hindsight fallback env: %s", env_exc)
+        self._client = None
+        return True
+
     def _ensure_writer(self) -> None:
         """Lazy-start the single retain-writer thread.
 
@@ -902,21 +1013,30 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug("Hindsight atexit shutdown failed: %s", exc)
 
     def _run_hindsight_operation(self, operation):
-        """Run an async Hindsight client operation, retrying once after idle shutdown."""
-        client = self._get_client()
-        try:
-            return self._run_sync(operation(client))
-        except Exception as exc:
-            if not self._is_retriable_embedded_connection_error(exc):
-                raise
-            logger.info(
-                "Hindsight embedded daemon appears unreachable; recreating client and retrying once: %s",
-                exc,
-            )
-            self._client = None
+        """Run an async Hindsight client operation with daemon and LLM fallbacks."""
+        last_exc: Exception | None = None
+        while True:
             client = self._get_client()
-            self._client = client
-            return self._run_sync(operation(client))
+            try:
+                return self._run_sync(operation(client))
+            except Exception as exc:
+                last_exc = exc
+                if self._is_retriable_embedded_connection_error(exc):
+                    logger.info(
+                        "Hindsight embedded daemon appears unreachable; recreating client and retrying once: %s",
+                        exc,
+                    )
+                    self._client = None
+                    client = self._get_client()
+                    self._client = client
+                    try:
+                        return self._run_sync(operation(client))
+                    except Exception as retry_exc:
+                        last_exc = retry_exc
+
+                if self._switch_to_next_llm_fallback(last_exc):
+                    continue
+                raise last_exc
 
     def initialize(self, session_id: str, **kwargs) -> None:
         self._session_id = str(session_id or "").strip()
@@ -995,6 +1115,13 @@ class HindsightMemoryProvider(MemoryProvider):
         self._api_key = self._config.get("apiKey") or self._config.get("api_key") or os.environ.get("HINDSIGHT_API_KEY", "")
         default_url = _DEFAULT_LOCAL_URL if self._mode in ("local_embedded", "local_external") else _DEFAULT_API_URL
         self._api_url = self._config.get("api_url") or os.environ.get("HINDSIGHT_API_URL", default_url)
+        if self._mode == "local_embedded":
+            self._llm_config_chain = _build_llm_config_chain(self._config)
+            self._llm_config_index = 0
+            self._config = dict(self._llm_config_chain[0])
+        else:
+            self._llm_config_chain = []
+            self._llm_config_index = 0
         self._llm_base_url = self._config.get("llm_base_url", "")
 
         banks = cfg_get(self._config, "banks", "hermes", default={})

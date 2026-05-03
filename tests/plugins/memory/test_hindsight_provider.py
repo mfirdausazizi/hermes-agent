@@ -20,6 +20,7 @@ from plugins.memory.hindsight import (
     RETAIN_SCHEMA,
     _load_config,
     _build_embedded_profile_env,
+    _build_llm_config_chain,
     _normalize_retain_tags,
     _resolve_bank_id_template,
     _sanitize_bank_segment,
@@ -298,6 +299,65 @@ class TestConfig:
 
         assert captured["idle_timeout"] == 0
         assert captured["llm_provider"] == "openai"
+
+    def test_llm_fallback_chain_normalizes_provider_model_aliases(self):
+        chain = _build_llm_config_chain({
+            "mode": "local_embedded",
+            "llm_provider": "openai_compatible",
+            "llm_model": "deepseek-v4-pro",
+            "llm_base_url": "https://ollama.com/v1",
+            "llm_fallbacks": [
+                {"provider": "openai_compatible", "model": "kimi-k2.6", "base_url": "https://ollama.com/v1"},
+                {"llm_provider": "openai_compatible", "llm_model": "deepseek-v4-pro", "llm_base_url": "https://ollama.com/v1"},
+            ],
+        })
+
+        assert [entry["llm_model"] for entry in chain] == ["deepseek-v4-pro", "kimi-k2.6"]
+        assert chain[1]["llm_base_url"] == "https://ollama.com/v1"
+
+    def test_hindsight_operation_switches_to_llm_fallback(self, tmp_path, monkeypatch):
+        user_home = tmp_path / "user-home"
+        user_home.mkdir()
+        monkeypatch.setenv("HOME", str(user_home))
+
+        class FakeManager:
+            def __init__(self):
+                self.stopped = []
+            def is_running(self, profile):
+                return True
+            def stop(self, profile):
+                self.stopped.append(profile)
+
+        manager = FakeManager()
+        p = HindsightMemoryProvider()
+        p._mode = "local_embedded"
+        p._config = {
+            "profile": "hermes",
+            "llm_provider": "openai_compatible",
+            "llm_model": "deepseek-v4-pro",
+            "llm_base_url": "https://ollama.com/v1",
+            "llm_fallbacks": [
+                {"llm_provider": "openai_compatible", "llm_model": "kimi-k2.6", "llm_base_url": "https://ollama.com/v1"},
+            ],
+        }
+        p._llm_config_chain = _build_llm_config_chain(p._config)
+        p._llm_config_index = 0
+        p._client = SimpleNamespace(_manager=manager)
+        monkeypatch.setattr(p, "_get_client", lambda: SimpleNamespace(_manager=manager))
+        monkeypatch.setattr(p, "_run_sync", lambda value: value)
+
+        attempts = []
+        def operation(_client):
+            attempts.append(p._config["llm_model"])
+            if len(attempts) == 1:
+                raise RuntimeError("LLM temporarily unavailable")
+            return "ok"
+
+        assert p._run_hindsight_operation(operation) == "ok"
+        assert attempts == ["deepseek-v4-pro", "kimi-k2.6"]
+        assert p._llm_config_index == 1
+        profile_env = user_home / ".hindsight" / "profiles" / "hermes.env"
+        assert "HINDSIGHT_API_LLM_MODEL=kimi-k2.6\n" in profile_env.read_text()
 
 
 class TestPostSetup:

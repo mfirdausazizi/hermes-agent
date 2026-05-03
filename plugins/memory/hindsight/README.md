@@ -108,8 +108,10 @@ Config file: `~/.hermes/hindsight/config.json`
 | `llm_provider` | `openai` | `openai`, `anthropic`, `gemini`, `groq`, `openrouter`, `minimax`, `ollama`, `lmstudio`, `openai_compatible` |
 | `llm_model` | per-provider | Model name (e.g. `gpt-4o-mini`, `qwen/qwen3.5-9b`) |
 | `llm_base_url` | — | Endpoint URL for `openai_compatible` (e.g. `http://192.168.1.10:8080/v1`) |
+| `llm_fallbacks` | `[]` | Optional retry list for local embedded mode. JSON/list of `{llm_provider,llm_model,llm_base_url}` entries. |
 
 The LLM API key is stored in `~/.hermes/.env` as `HINDSIGHT_LLM_API_KEY`.
+When a local-embedded Hindsight operation fails, Hermes first retries stale daemon connections, then switches to the next `llm_fallbacks` entry for the current process and restarts the embedded daemon with that LLM config.
 
 ## Tools
 
