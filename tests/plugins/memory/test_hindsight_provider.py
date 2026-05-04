@@ -366,6 +366,23 @@ class TestPostSetup:
         user_home = tmp_path / "user-home"
         user_home.mkdir()
         monkeypatch.setenv("HOME", str(user_home))
+        for key in (
+            "HINDSIGHT_API_LLM_MAX_CONCURRENT",
+            "HINDSIGHT_API_RETAIN_LLM_MAX_CONCURRENT",
+            "HINDSIGHT_API_REFLECT_LLM_MAX_CONCURRENT",
+            "HINDSIGHT_API_CONSOLIDATION_LLM_MAX_CONCURRENT",
+            "HINDSIGHT_API_RETAIN_MAX_CONCURRENT",
+            "HINDSIGHT_API_RECALL_MAX_CONCURRENT",
+            "HINDSIGHT_API_WORKER_MAX_SLOTS",
+            "HINDSIGHT_API_WORKER_CONSOLIDATION_MAX_SLOTS",
+            "HINDSIGHT_API_WORKER_RETAIN_MAX_SLOTS",
+            "HINDSIGHT_API_WORKER_FILE_CONVERT_RETAIN_MAX_SLOTS",
+            "HINDSIGHT_API_WORKER_REFRESH_MENTAL_MODEL_MAX_SLOTS",
+            "HINDSIGHT_API_LLM_FALLBACKS",
+            "HINDSIGHT_API_LLM_FALLBACK_COOLDOWN_SECONDS",
+            "HINDSIGHT_API_LLM_FALLBACK_ERROR_THRESHOLD",
+        ):
+            monkeypatch.delenv(key, raising=False)
 
         selections = iter([1, 0])  # local_embedded, openai
         monkeypatch.setattr("hermes_cli.memory_setup._curses_select", lambda *args, **kwargs: next(selections))

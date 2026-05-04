@@ -1,0 +1,345 @@
+--- /Users/neo/.cache/uv/archive-v0/caXyz2cYFFDYoGWXEHNRY/lib/python3.11/site-packages/hindsight_api/engine/llm_wrapper.py.bak-before-fallback-router	2026-05-04 12:03:28
++++ /Users/neo/.cache/uv/archive-v0/caXyz2cYFFDYoGWXEHNRY/lib/python3.11/site-packages/hindsight_api/engine/llm_wrapper.py	2026-05-04 12:03:28
+@@ -9,6 +9,7 @@
+ import re
+ import time
+ import uuid
++from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -48,6 +49,116 @@
+ _global_llm_semaphore = asyncio.Semaphore(_llm_max_concurrent)
+ 
+ 
++@dataclass(frozen=True)
++class LLMFallbackSpec:
++    provider: str
++    model: str
++    base_url: str = ""
++    api_key: str | None = None
++    api_key_env: str | None = None
++
++
++@dataclass(frozen=True)
++class LLMRouteKey:
++    provider: str
++    model: str
++    base_url: str = ""
++
++
++_llm_fallback_unhealthy_until: dict[LLMRouteKey, float] = {}
++_llm_fallback_lock = asyncio.Lock()
++
++
++def _route_key(provider: str, model: str, base_url: str | None = None) -> LLMRouteKey:
++    return LLMRouteKey(provider.lower(), model, base_url or "")
++
++
++def _load_llm_fallback_specs() -> list[LLMFallbackSpec]:
++    raw = os.getenv("HINDSIGHT_API_LLM_FALLBACKS", "").strip()
++    if not raw:
++        return []
++    try:
++        data = json.loads(raw)
++    except Exception:
++        logger.warning("Invalid HINDSIGHT_API_LLM_FALLBACKS JSON; ignoring")
++        return []
++    if isinstance(data, dict):
++        data = [data]
++    if not isinstance(data, list):
++        return []
++
++    specs: list[LLMFallbackSpec] = []
++    for item in data:
++        if not isinstance(item, dict):
++            continue
++        provider = str(item.get("provider") or item.get("llm_provider") or "").strip().lower()
++        model = str(item.get("model") or item.get("llm_model") or "").strip()
++        if not provider or not model:
++            continue
++        api_key_env = item.get("api_key_env") or item.get("llm_api_key_env")
++        api_key = item.get("api_key") or item.get("llm_api_key")
++        if api_key_env:
++            api_key = os.getenv(str(api_key_env), str(api_key or ""))
++        specs.append(
++            LLMFallbackSpec(
++                provider=provider,
++                model=model,
++                base_url=str(item.get("base_url") or item.get("llm_base_url") or ""),
++                api_key=str(api_key) if api_key else None,
++                api_key_env=str(api_key_env) if api_key_env else None,
++            )
++        )
++    return specs
++
++
++def _fallback_reason(exc: BaseException) -> str | None:
++    if isinstance(exc, APIStatusError):
++        status_code = getattr(exc, "status_code", None)
++        if status_code in (429, 500, 502, 503, 504):
++            return f"HTTP {status_code}"
++        return None
++    if isinstance(exc, APIConnectionError):
++        return "connection_error"
++    if isinstance(exc, httpx.HTTPStatusError):
++        status_code = exc.response.status_code
++        if status_code in (429, 500, 502, 503, 504):
++            return f"HTTP {status_code}"
++        return None
++    if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError)):
++        return type(exc).__name__
++    return None
++
++
++async def _is_route_unhealthy(key: LLMRouteKey) -> bool:
++    until = _llm_fallback_unhealthy_until.get(key, 0.0)
++    now = time.monotonic()
++    if until <= now:
++        if until:
++            _llm_fallback_unhealthy_until.pop(key, None)
++            logger.info(
++                "LLM fallback router: %s/%s cooldown expired; eligible again",
++                key.provider,
++                key.model,
++            )
++        return False
++    return True
++
++
++async def _mark_route_unhealthy(key: LLMRouteKey, cooldown_seconds: float, reason: str, scope: str) -> None:
++    if cooldown_seconds <= 0:
++        return
++    async with _llm_fallback_lock:
++        _llm_fallback_unhealthy_until[key] = time.monotonic() + cooldown_seconds
++    logger.warning(
++        "LLM fallback router: marking %s/%s unhealthy for %.0fs due to %s in scope=%s",
++        key.provider,
++        key.model,
++        cooldown_seconds,
++        reason,
++        scope,
++    )
++
++
+ def sanitize_llm_output(text: str | None) -> str | None:
+     """
+     Sanitize text by removing characters that break downstream systems.
+@@ -458,6 +569,13 @@
+         self._mock_calls: list[dict] = []
+         self._mock_response: Any = None
+ 
++        self._fallback_specs = _load_llm_fallback_specs()
++        self._fallback_impls: dict[LLMRouteKey, Any] = {}
++        try:
++            self._fallback_cooldown_seconds = float(os.getenv("HINDSIGHT_API_LLM_FALLBACK_COOLDOWN_SECONDS", "300"))
++        except ValueError:
++            self._fallback_cooldown_seconds = 300.0
++
+     @property
+     def _client(self) -> Any:
+         """
+@@ -501,6 +619,55 @@
+         """
+         await self._provider_impl.verify_connection()
+ 
++    def _get_fallback_impl(self, spec: LLMFallbackSpec) -> Any:
++        key = _route_key(spec.provider, spec.model, spec.base_url or self.base_url)
++        if key not in self._fallback_impls:
++            self._fallback_impls[key] = create_llm_provider(
++                provider=spec.provider,
++                api_key=spec.api_key or self.api_key,
++                base_url=spec.base_url or self.base_url,
++                model=spec.model,
++                reasoning_effort=self.reasoning_effort,
++                groq_service_tier=self.groq_service_tier,
++                openai_service_tier=self.openai_service_tier,
++                extra_body=self.extra_body,
++                gemini_safety_settings=self.gemini_safety_settings,
++            )
++        return self._fallback_impls[key]
++
++    async def _llm_route_candidates(self, scope: str) -> list[tuple[LLMRouteKey, Any, LLMFallbackSpec | None, bool]]:
++        primary_key = _route_key(self.provider, self.model, self.base_url)
++        primary = [(primary_key, self._provider_impl, None, True)]
++        fallbacks = [
++            (
++                _route_key(spec.provider, spec.model, spec.base_url or self.base_url),
++                None,
++                spec,
++                False,
++            )
++            for spec in self._fallback_specs
++        ]
++        if not await _is_route_unhealthy(primary_key):
++            return primary + fallbacks
++        if fallbacks:
++            logger.info(
++                "LLM fallback router: primary %s/%s is cooling down; trying fallback first for scope=%s",
++                primary_key.provider,
++                primary_key.model,
++                scope,
++            )
++        return fallbacks + primary
++
++    @staticmethod
++    def _sync_mock_calls(provider_name: str, provider_impl: Any) -> list[dict] | None:
++        if provider_name != "mock":
++            return None
++        from .providers.mock_llm import MockLLM
++
++        if isinstance(provider_impl, MockLLM):
++            return provider_impl.get_mock_calls()
++        return None
++
+     async def call(
+         self,
+         messages: list[dict[str, str]],
+@@ -548,32 +715,50 @@
+         structured = "+structured" if response_format is not None else ""
+         set_stage(f"llm.{self.provider}.{scope}{structured}")
+ 
+-        async with _global_llm_semaphore:
+-            # Delegate to provider implementation
+-            result = await self._provider_impl.call(
+-                messages=messages,
+-                response_format=response_format,
+-                max_completion_tokens=max_completion_tokens,
+-                temperature=temperature,
+-                scope=scope,
+-                max_retries=max_retries,
+-                initial_backoff=initial_backoff,
+-                max_backoff=max_backoff,
+-                skip_validation=skip_validation,
+-                strict_schema=strict_schema,
+-                return_usage=return_usage,
+-            )
++        last_error: BaseException | None = None
++        for route_key, provider_impl, fallback_spec, is_primary in await self._llm_route_candidates(scope):
++            if not is_primary and await _is_route_unhealthy(route_key):
++                continue
++            if fallback_spec is not None:
++                provider_impl = self._get_fallback_impl(fallback_spec)
++            if not is_primary:
++                logger.info(
++                    "LLM fallback router: retrying scope=%s with %s/%s",
++                    scope,
++                    route_key.provider,
++                    route_key.model,
++                )
++            try:
++                async with _global_llm_semaphore:
++                    result = await provider_impl.call(
++                        messages=messages,
++                        response_format=response_format,
++                        max_completion_tokens=max_completion_tokens,
++                        temperature=temperature,
++                        scope=scope,
++                        max_retries=max_retries,
++                        initial_backoff=initial_backoff,
++                        max_backoff=max_backoff,
++                        skip_validation=skip_validation,
++                        strict_schema=strict_schema,
++                        return_usage=return_usage,
++                    )
+ 
+-            # Backward compatibility: Update mock call tracking for mock provider
+-            # This allows existing tests using LLMProvider._mock_calls to continue working
+-            if self.provider == "mock":
+-                from .providers.mock_llm import MockLLM
+-
+-                if isinstance(self._provider_impl, MockLLM):
+-                    # Sync the mock calls from provider implementation to wrapper
+-                    self._mock_calls = self._provider_impl.get_mock_calls()
++                    mock_calls = self._sync_mock_calls(self.provider, provider_impl)
++                    if mock_calls is not None:
++                        self._mock_calls = mock_calls
++                    return result
++            except BaseException as exc:
++                reason = _fallback_reason(exc)
++                if reason is None:
++                    raise
++                last_error = exc
++                await _mark_route_unhealthy(route_key, self._fallback_cooldown_seconds, reason, scope)
++                continue
+ 
+-            return result
++        if last_error is not None:
++            raise last_error
++        raise RuntimeError("No LLM route candidates available")
+ 
+     async def call_with_tools(
+         self,
+@@ -608,31 +793,49 @@
+ 
+         set_stage(f"llm.{self.provider}.{scope}+tools")
+ 
+-        async with _global_llm_semaphore:
+-            # Delegate to provider implementation
+-            result = await self._provider_impl.call_with_tools(
+-                messages=messages,
+-                tools=tools,
+-                max_completion_tokens=max_completion_tokens,
+-                temperature=temperature,
+-                scope=scope,
+-                max_retries=max_retries,
+-                initial_backoff=initial_backoff,
+-                max_backoff=max_backoff,
+-                tool_choice=tool_choice,
+-            )
+-
+-            # Backward compatibility: Update mock call tracking for mock provider
+-            # This allows existing tests using LLMProvider._mock_calls to continue working
+-            if self.provider == "mock":
+-                from .providers.mock_llm import MockLLM
+-
+-                if isinstance(self._provider_impl, MockLLM):
+-                    # Sync the mock calls from provider implementation to wrapper
+-                    self._mock_calls = self._provider_impl.get_mock_calls()
++        last_error: BaseException | None = None
++        for route_key, provider_impl, fallback_spec, is_primary in await self._llm_route_candidates(scope):
++            if not is_primary and await _is_route_unhealthy(route_key):
++                continue
++            if fallback_spec is not None:
++                provider_impl = self._get_fallback_impl(fallback_spec)
++            if not is_primary:
++                logger.info(
++                    "LLM fallback router: retrying scope=%s with %s/%s",
++                    scope,
++                    route_key.provider,
++                    route_key.model,
++                )
++            try:
++                async with _global_llm_semaphore:
++                    result = await provider_impl.call_with_tools(
++                        messages=messages,
++                        tools=tools,
++                        max_completion_tokens=max_completion_tokens,
++                        temperature=temperature,
++                        scope=scope,
++                        max_retries=max_retries,
++                        initial_backoff=initial_backoff,
++                        max_backoff=max_backoff,
++                        tool_choice=tool_choice,
++                    )
+ 
+-            return result
++                    mock_calls = self._sync_mock_calls(self.provider, provider_impl)
++                    if mock_calls is not None:
++                        self._mock_calls = mock_calls
++                    return result
++            except BaseException as exc:
++                reason = _fallback_reason(exc)
++                if reason is None:
++                    raise
++                last_error = exc
++                await _mark_route_unhealthy(route_key, self._fallback_cooldown_seconds, reason, scope)
++                continue
+ 
++        if last_error is not None:
++            raise last_error
++        raise RuntimeError("No LLM route candidates available")
++
+     def set_response_callback(self, fn: Any) -> None:
+         """Set a callback invoked on each call() instead of the fixed mock response."""
+         if self.provider == "mock":
