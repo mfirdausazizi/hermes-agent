@@ -329,6 +329,23 @@ def _build_embedded_profile_env(config: dict[str, Any], *, llm_api_key: str | No
     if current_base_url:
         env_values["HINDSIGHT_API_LLM_BASE_URL"] = str(current_base_url)
 
+    # Preserve optional daemon tuning values from the Hermes process env when
+    # materializing the standalone embedded profile env. Without this whitelist,
+    # Hermes rewrites ~/.hindsight/profiles/<profile>.env on startup and drops
+    # important Hindsight API controls such as Ollama Cloud concurrency caps.
+    for key in (
+        "HINDSIGHT_API_LLM_MAX_CONCURRENT",
+        "HINDSIGHT_API_RETAIN_LLM_MAX_CONCURRENT",
+        "HINDSIGHT_API_REFLECT_LLM_MAX_CONCURRENT",
+        "HINDSIGHT_API_CONSOLIDATION_LLM_MAX_CONCURRENT",
+        "HINDSIGHT_API_RETAIN_MAX_CONCURRENT",
+        "HINDSIGHT_API_RECALL_MAX_CONCURRENT",
+        "HINDSIGHT_API_WORKER_MAX_SLOTS",
+    ):
+        value = os.environ.get(key)
+        if value not in (None, ""):
+            env_values[key] = str(value)
+
     idle_timeout = (
         config.get("idle_timeout")
         if config.get("idle_timeout") is not None
